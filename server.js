@@ -5,6 +5,31 @@ const bodyParser = require('body-parser');
 const { v4: uuidv4 } = require('uuid');
 const { MongoClient } = require('mongodb');
 const path = require('path');
+const crypto = require('crypto');
+
+// ============ PASSWORD HASHING ============
+// scrypt with a random per-user salt, stored as  scrypt$<salt hex>$<hash hex>
+function hashPassword(password) {
+    const salt = crypto.randomBytes(16);
+    const hash = crypto.scryptSync(String(password), salt, 64);
+    return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+function isHashed(stored) {
+    return typeof stored === 'string' && stored.startsWith('scrypt$');
+}
+
+// Returns true when the password matches. Also accepts old plain-text records so
+// existing accounts still log in; the caller re-hashes them right after.
+function verifyPassword(password, stored) {
+    if (typeof stored !== 'string' || stored.length === 0) return false;
+    if (!isHashed(stored)) return stored === String(password);
+    const [, saltHex, hashHex] = stored.split('$');
+    if (!saltHex || !hashHex) return false;
+    const expected = Buffer.from(hashHex, 'hex');
+    const actual = crypto.scryptSync(String(password), Buffer.from(saltHex, 'hex'), expected.length);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+}
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -163,7 +188,7 @@ app.post('/api/instructors/login', async (req, res) => {
             instructor = {
                 id: uuidv4(),
                 username,
-                password, // In production, hash this!
+                password: hashPassword(password),
                 name,
                 email,
                 createdAt: new Date().toISOString()
@@ -177,8 +202,17 @@ app.post('/api/instructors/login', async (req, res) => {
             }
         } else {
             // Verify password
-            if (instructor.password !== password) {
+            if (!verifyPassword(password, instructor.password)) {
                 return res.status(401).json({ error: 'كلمة المرور غير صحيحة' });
+            }
+            // Upgrade an account that still stores its password in plain text
+            if (!isHashed(instructor.password)) {
+                const upgraded = hashPassword(password);
+                if (instructorsCollection) {
+                    await instructorsCollection.updateOne({ id: instructor.id }, { $set: { password: upgraded } });
+                } else {
+                    instructor.password = upgraded;
+                }
             }
         }
 
